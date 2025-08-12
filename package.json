@@ -1,0 +1,21 @@
+{
+  "name": "telegram-file-to-link",
+  "version": "1.0.0",
+  "module": "index.ts",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "build": "bun build ./src/index.ts --outdir ./dist --target node"
+  },
+  "peerDependencies": {
+    "typescript": "^5.9.2"
+  },
+  "dependencies": {
+    "googleapis": "^155.0.1",
+    "telegraf": "^4.16.3",
+    "telegram": "^2.26.22",
+    "ts-node": "^10.9.2"
+  }
+}
