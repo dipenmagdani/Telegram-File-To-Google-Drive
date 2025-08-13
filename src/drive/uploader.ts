@@ -1,188 +1,150 @@
-//#file upload to google drive with maximum speed optimizations
 import { drive_v3, google } from "googleapis";
-import { Readable, PassThrough } from "stream";
+import { PassThrough, Readable } from "stream";
 
 export class DriveUploader {
   private drive: drive_v3.Drive;
+  private targetFolderId: string;
 
-  constructor(auth: any) {
+  constructor(auth: any, targetFolderId?: string) {
     this.drive = google.drive({
       version: "v3",
       auth,
-      // HTTP optimizations
-      timeout: 300000, // 5 minute timeout for large files
-      retryConfig: {
-        retry: 3,
-        retryDelay: 1000,
-        httpMethodsToRetry: ["GET", "PUT", "POST"],
-        statusCodesToRetry: [
-          [100, 199],
-          [429, 429],
-          [500, 599],
-        ],
-      },
     });
+    // Extract folder ID from the shared link
+    this.targetFolderId = targetFolderId || "1zOV3M9ocRkpjzxguUkF8akgxMYOd-Dj-";
   }
 
-  async uploadFile(
-    stream: any,
+  async uploadStream(
+    stream: Readable,
     filename: string,
+    totalSize?: number,
     progressCallback?: (uploadedBytes: number, totalBytes?: number) => void,
     options?: { abortSignal?: AbortSignal }
   ): Promise<string> {
-    try {
-      // Convert buffer to stream if needed
-      let uploadStream = stream;
-      let totalSize: number | undefined;
+    const progressStream = new PassThrough();
+    let uploadedBytes = 0;
 
-      if (Buffer.isBuffer(stream)) {
-        totalSize = stream.length;
-        uploadStream = Readable.from(stream);
-      }
-
-      // Create a pass-through stream for progress tracking
-      const progressStream = new PassThrough();
-      let uploadedBytes = 0;
-
-      if (progressCallback) {
-        progressStream.on("data", (chunk) => {
-          uploadedBytes += chunk.length;
+    if (progressCallback) {
+      progressStream.on("data", (chunk) => {
+        uploadedBytes += chunk.length;
+        try {
           progressCallback(uploadedBytes, totalSize);
-        });
-      }
-
-      // Pipe the original stream through the progress tracker
-      uploadStream.pipe(progressStream);
-
-      // Use resumable upload for better performance and reliability
-      const response = await this.drive.files.create(
-        {
-          requestBody: {
-            name: filename,
-            mimeType: "application/octet-stream",
-            // Set parents to root for faster access
-            parents: undefined,
-          },
-          media: {
-            body: progressStream,
-            // Resumable upload for large files
-            mimeType: "application/octet-stream",
-          },
-          fields: "id,webViewLink,webContentLink,size",
-          // Enable resumable uploads for files > 5MB
-          uploadType:
-            totalSize && totalSize > 5 * 1024 * 1024 ? "resumable" : "media",
-        },
-        { signal: options?.abortSignal as any }
-      );
-
-      // Make the file publicly accessible for faster access
-      if (response.data?.id) {
-        await this.makeFilePublic(response.data.id);
-        // Return direct download link for faster access
-        return `https://drive.google.com/uc?export=download&id=${response.data.id}`;
-      }
-
-      return response.data?.webViewLink ?? "";
-    } catch (error: any) {
-      console.error("Upload error:", error);
-      throw new Error(`Upload failed: ${error.message}`);
-    }
-  }
-
-  // Make file publicly accessible for faster access
-  private async makeFilePublic(fileId: string): Promise<void> {
-    try {
-      await this.drive.permissions.create({
-        fileId: fileId,
-        requestBody: {
-          role: "reader",
-          type: "anyone",
-        },
+        } catch (error: any) {
+          if (error.message?.includes("cancelled")) {
+            progressStream.destroy();
+            stream.destroy();
+            throw error;
+          }
+        }
       });
-    } catch (error) {
-      console.warn("Could not make file public:", error);
-      // Continue without failing - file will still be accessible with share link
     }
-  }
 
-  // Method to upload with parallel chunks for very large files
-  async uploadLargeFile(
-    buffer: Buffer,
-    filename: string,
-    progressCallback?: (uploadedBytes: number, totalBytes?: number) => void
-  ): Promise<string> {
-    const totalSize = buffer.length;
-    const chunkSize = 16 * 1024 * 1024; // 16MB chunks for parallel upload
+    stream.pipe(progressStream);
 
-    if (totalSize <= chunkSize) {
-      // Use regular upload for smaller files
-      return this.uploadFile(buffer, filename, progressCallback);
+    // Check for cancellation before starting upload
+    if (options?.abortSignal?.aborted) {
+      throw new Error("Upload cancelled by user");
     }
 
     try {
-      // Create file metadata first
-      const createResponse = await this.drive.files.create({
+      // First, try uploading to the specified folder
+      const response = await this.drive.files.create({
         requestBody: {
           name: filename,
           mimeType: "application/octet-stream",
+          parents: [this.targetFolderId], // Upload to specific folder
+        },
+        media: {
+          body: progressStream,
         },
         fields: "id",
-        uploadType: "resumable",
+        supportsAllDrives: true, // Support shared drives
       });
 
-      const fileId = createResponse.data.id;
-      if (!fileId) {
-        throw new Error("Failed to create file");
+      if (response.data?.id) {
+        await this.makeFilePublic(response.data.id);
+        return `https://drive.google.com/uc?export=download&id=${response.data.id}`;
       }
 
-      // Upload in parallel chunks
-      const chunks: Buffer[] = [];
-      for (let i = 0; i < totalSize; i += chunkSize) {
-        chunks.push(buffer.slice(i, Math.min(i + chunkSize, totalSize)));
-      }
+      throw new Error("Upload failed");
+    } catch (error: any) {
+      // If folder access fails, try uploading to root and then moving
+      if (
+        error.message?.includes("parents") ||
+        error.message?.includes("insufficient") ||
+        error.message?.includes("access")
+      ) {
+        console.log(
+          "Folder access denied, trying alternative upload method..."
+        );
 
-      let uploadedBytes = 0;
-
-      // Upload chunks sequentially but with optimized streaming
-      for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i];
-        const start = i * chunkSize;
-        const end = start + chunk.length - 1;
-
-        await this.uploadChunk(fileId, chunk, start, end, totalSize);
-        uploadedBytes += chunk.length;
+        // Recreate the progress stream since the previous one might be consumed
+        const retryStream = new PassThrough();
+        let retryUploadedBytes = 0;
 
         if (progressCallback) {
-          progressCallback(uploadedBytes, totalSize);
+          retryStream.on("data", (chunk) => {
+            retryUploadedBytes += chunk.length;
+            try {
+              progressCallback(retryUploadedBytes, totalSize);
+            } catch (error: any) {
+              if (error.message?.includes("cancelled")) {
+                retryStream.destroy();
+                throw error;
+              }
+            }
+          });
+        }
+
+        stream.pipe(retryStream);
+
+        // Upload to root folder (no parents specified)
+        const rootResponse = await this.drive.files.create({
+          requestBody: {
+            name: `[TelegramBot] ${filename}`,
+            mimeType: "application/octet-stream",
+            description: `Uploaded by Telegram Bot. Original target folder: ${this.targetFolderId}`,
+          },
+          media: {
+            body: retryStream,
+          },
+          fields: "id",
+        });
+
+        if (rootResponse.data?.id) {
+          await this.makeFilePublic(rootResponse.data.id);
+          return `https://drive.google.com/uc?export=download&id=${rootResponse.data.id}`;
         }
       }
+      // Handle service account quota error
+      if (
+        error.message?.includes("storage quota") ||
+        error.message?.includes("Service Accounts")
+      ) {
+        throw new Error(
+          `❌ Google Drive Service Account needs folder access. Please share this folder with the service account:\n\n` +
+            `📧 Service Account Email: telegram-drive-bot@telegram-drive-bot-468817.iam.gserviceaccount.com\n` +
+            `📁 Target Folder: https://drive.google.com/drive/folders/${this.targetFolderId}\n\n` +
+            `Steps:\n` +
+            `1. Open the folder link above\n` +
+            `2. Click 'Share' button\n` +
+            `3. Add the service account email as Editor\n` +
+            `4. Try uploading again`
+        );
+      }
 
-      // Make file public and return download link
-      await this.makeFilePublic(fileId);
-      return `https://drive.google.com/uc?export=download&id=${fileId}`;
-    } catch (error: any) {
-      console.error("Large file upload error:", error);
-      throw new Error(`Large file upload failed: ${error.message}`);
+      throw error;
     }
   }
 
-  private async uploadChunk(
-    fileId: string,
-    chunk: Buffer,
-    start: number,
-    end: number,
-    totalSize: number
-  ): Promise<void> {
-    const chunkStream = Readable.from(chunk);
-
-    // Note: For large file uploads, consider using the resumable upload API
-    // For now, we'll use a simpler approach
-    await this.drive.files.update({
-      fileId: fileId,
-      media: {
-        body: chunkStream,
-      },
-    });
+  private async makeFilePublic(fileId: string): Promise<void> {
+    try {
+      await this.drive.permissions.create({
+        fileId,
+        requestBody: { role: "reader", type: "anyone" },
+      });
+    } catch (error) {
+      console.warn("Could not make file public:", error);
+    }
   }
 }
